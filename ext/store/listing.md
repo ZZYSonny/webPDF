@@ -1,7 +1,7 @@
 # Chrome Web Store listing
 
 Everything the store asks for, ready to paste. The package is
-`dist/ext/webpdf-0.1.0.zip`; this directory is the listing around it: the icon,
+`dist/ext/webpdf-0.1.1.zip`; this directory is the listing around it: the icon,
 the screenshots, the two promotional tiles, and the words.
 
 The store item is **webPDF**, id `mfbmigolccdnfnklinknapcnoigdbefk` (the store
@@ -100,13 +100,13 @@ Saves two small values in chrome.storage.local, both local and never transmitted
 `declarativeNetRequestWithHostAccess`
 
 ```
-Adds exactly one dynamic rule and no static rules: a main-frame navigation whose URL path ends in .pdf (http, https or file) is redirected to the extension's own viewer page. This is how a PDF replaces Chrome's built-in viewer before the document is downloaded. The rule is replaced on every start, and it never blocks or modifies a request.
+Adds two dynamic rules and no static rules: main-frame navigations whose URL path ends in .pdf (http, https or file), or whose Content-Type response header is application/pdf (excluding attachment downloads), are redirected to the extension's own viewer page before the document is downloaded or committed. The rules are replaced on every start, and never block or modify requests.
 ```
 
 `webRequest`
 
 ```
-Observes response headers for main-frame navigations only, to recognise a PDF served from a URL that does not end in .pdf (for example arxiv.org/pdf/1706.03762v7) by its Content-Type: application/pdf. It does not read request bodies, does not modify headers, does not inspect subresources, and leaves responses sent as attachments alone.
+Fallback for older Chrome versions that do not support response-header conditions in declarativeNetRequest: observes response headers for main-frame navigations only, to recognise a PDF served from a URL that does not end in .pdf (for example arxiv.org/pdf/1706.03762v7) by its Content-Type: application/pdf. It does not read request bodies, does not modify headers, does not inspect subresources, and leaves responses sent as attachments alone.
 ```
 
 `webNavigation`
@@ -155,7 +155,7 @@ CSP: script-src 'self' 'wasm-unsafe-eval'
 
 webPDF declares only the shared core, with no content scripts at all:
 
-| | PDF Viewer 4.6.129 | webPDF 0.1.0 |
+| | PDF Viewer 4.6.129 | webPDF 0.1.1 |
 | --- | --- | --- |
 | `<all_urls>` host permission | yes | yes |
 | `declarativeNetRequestWithHostAccess` | yes | yes |
@@ -203,7 +203,7 @@ URL resolves.
 npm run build:extension
 ```
 
-writes `dist/ext/webpdf/` and `dist/ext/webpdf-0.1.0.zip`. Upload the **zip**,
+writes `dist/ext/webpdf/` and `dist/ext/webpdf-0.1.1.zip`. Upload the **zip**,
 never a `.crx`; the package deliberately has no manifest `key`, because the store
-assigns the id itself. If the store says version `0.1.0` already exists, raise
+assigns the id itself. If the store says version `0.1.1` already exists, raise
 `version` in `package.json`, rebuild, and upload the new zip.

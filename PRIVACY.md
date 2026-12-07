@@ -48,16 +48,19 @@ only for PDFs, and only in the way described here.
 last PDF in `chrome.storage.local`. It keeps no history of earlier documents,
 no settings and no document content.
 
-**`declarativeNetRequestWithHostAccess`** adds one dynamic rule, and no static
-rules: a top-level navigation whose URL path ends in `.pdf` is redirected to the
-extension's own viewer page before the file is downloaded. The rule is replaced
-whenever the extension starts, and it never blocks or modifies a request.
+**`declarativeNetRequestWithHostAccess`** adds two dynamic rules, and no static
+rules: top-level navigations whose URL path ends in `.pdf`, or whose
+`Content-Type` response header is `application/pdf` (excluding `attachment`
+downloads), are redirected to the extension's own viewer page before the file is
+downloaded or committed. The rules are replaced whenever the extension starts,
+and they never block or modify requests.
 
-**`webRequest`** reads the `Content-Type` and `Content-Disposition` headers of
-top-level navigations, so a PDF served from a URL without a `.pdf` ending (for
-example `arxiv.org/pdf/1706.03762v7`) is recognised by its content type. It does
-not read request bodies, does not modify headers, does not inspect subresources,
-and leaves responses sent as attachments alone.
+**`webRequest`** acts as a fallback on older Chrome versions that do not support
+response-header conditions in `declarativeNetRequest`, reading `Content-Type`
+and `Content-Disposition` headers of top-level navigations so a PDF served from
+a URL without a `.pdf` ending (for example `arxiv.org/pdf/1706.03762v7`) is
+still recognised. It does not read request bodies, does not modify headers, does
+not inspect subresources, and leaves responses sent as attachments alone.
 
 **`webNavigation`** watches top-level commits, so a navigation that has already
 committed as a PDF can still be handed to the viewer: a local `file://` PDF, or a

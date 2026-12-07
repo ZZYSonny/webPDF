@@ -53,6 +53,11 @@ declare namespace chrome {
   }
 
   namespace declarativeNetRequest {
+    interface HeaderInfo {
+      header: string;
+      values?: string[];
+      excludedValues?: string[];
+    }
     interface Rule {
       id: number;
       priority?: number;
@@ -65,6 +70,8 @@ declare namespace chrome {
         urlFilter?: string;
         resourceTypes?: string[];
         isUrlFilterCaseSensitive?: boolean;
+        responseHeaders?: HeaderInfo[];
+        excludedResponseHeaders?: HeaderInfo[];
       };
     }
     /** Rules stored in the profile: they apply whether or not the worker runs. */
@@ -120,6 +127,8 @@ declare namespace chrome {
     function get(tabId: number): Promise<Tab>;
     function update(tabId: number, props: { url?: string; active?: boolean }): Promise<Tab>;
     function create(props: { url?: string; active?: boolean }): Promise<Tab>;
+    function goBack(tabId?: number): Promise<void>;
+    const onRemoved: { addListener(callback: (tabId: number) => void): void };
   }
 
   namespace action {

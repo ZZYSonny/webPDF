@@ -59,7 +59,7 @@ import type { AddressInfo } from 'node:net';
 
 import { attach, launch } from './cdp.ts';
 import { PAPERS, cachedFile } from '../pdf-cache.ts';
-import { verifyCrx } from '../../scripts/crx.ts';
+import { extensionId, verifyCrx } from '../../scripts/crx.ts';
 import type { Browser, Page } from './cdp.ts';
 import type { PdfViewer } from '../../demo/viewer.ts';
 
@@ -99,14 +99,37 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  * answered depends on the path.
  */
 const bare = http.createServer((req, res) => {
-  if (new URL(req.url ?? '/', 'http://x').pathname === '/viewer') {
+  const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+  if (pathname === '/viewer') {
     const body = Buffer.from(STUB_VIEWER);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': String(body.length) });
     res.end(body);
     return;
   }
+  if (pathname === '/index') {
+    const body = Buffer.from(
+      `<!doctype html><meta charset="utf-8"><title>Referrer</title>
+      <a id="dotpdf" href="/paper.pdf#page=3" style="display:block;padding:8px">dotpdf</a>
+      <a id="nopdf" href="/doc-nopdf#page=4" style="display:block;padding:8px">nopdf</a>
+      <a id="redir" href="/go" style="display:block;padding:8px">redir</a>
+      <a id="attach" href="/attach" style="display:block;padding:8px">attach</a>`,
+    );
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': String(body.length) });
+    res.end(body);
+    return;
+  }
+  if (pathname === '/go') {
+    res.writeHead(302, { Location: '/doc-nopdf' });
+    res.end();
+    return;
+  }
   const body = fs.readFileSync(file);
-  res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': String(body.length) });
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/pdf',
+    'Content-Length': String(body.length),
+  };
+  if (pathname === '/attach') headers['Content-Disposition'] = 'attachment; filename="paper.pdf"';
+  res.writeHead(200, headers);
   res.end(body);
 });
 await new Promise<void>((resolve) => bare.listen(0, '127.0.0.1', () => resolve()));
@@ -162,6 +185,8 @@ async function withExtension(
   }
   // Which viewer this build frames is a build-time answer, and the only one the
   // test cannot choose for itself: the rest of the flow is the same either way.
+  const manifest = JSON.parse(fs.readFileSync(path.join(where, 'manifest.json'), 'utf8')) as { key?: string };
+  const expectedId = manifest.key ? extensionId(Buffer.from(manifest.key, 'base64')) : null;
   const staged = JSON.parse(fs.readFileSync(path.join(where, 'viewer.json'), 'utf8')) as { app: string };
   if (expectApp && !staged.app.startsWith(expectApp)) {
     throw new Error(
@@ -177,7 +202,11 @@ async function withExtension(
   let id: string | null = null;
   for (let i = 0; i < 80 && !id; i++) {
     const targets = (await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json()) as TargetListItem[];
-    const worker = targets.find((target) => /^service_worker chrome-extension:\/\/[a-p]+\/background\.js$/.test(`${target.type} ${target.url}`));
+    const worker = targets.find((target) =>
+      expectedId
+        ? target.type === 'service_worker' && target.url === `chrome-extension://${expectedId}/background.js`
+        : /^service_worker chrome-extension:\/\/[a-p]+\/background\.js$/.test(`${target.type} ${target.url}`),
+    );
     if (worker) id = new URL(worker.url).host;
     else await sleep(150);
   }
@@ -188,7 +217,7 @@ async function withExtension(
   // The rule that redirects `.pdf` navigations is written by the worker, a moment
   // after it comes up. A real reader cannot open a PDF in that moment; the test
   // asks the worker whether it is done rather than pretending it cannot happen.
-  const workerId = await waitForRule(browser);
+  const workerId = await waitForRule(browser, id);
   return { browser, id, workerId, viewer: staged.app };
 }
 
@@ -199,9 +228,9 @@ interface CdpReply {
 }
 
 /** The worker's own rules: is the redirect in place yet? */
-async function waitForRule(browser: Browser): Promise<string> {
+async function waitForRule(browser: Browser, id: string): Promise<string> {
   const list = (await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json()) as TargetListItem[];
-  const worker = list.find((target) => target.url.endsWith('/background.js'));
+  const worker = list.find((target) => target.url === `chrome-extension://${id}/background.js`);
   if (!worker) throw new Error('no service worker to ask');
   const socket = new WebSocket(worker.webSocketDebuggerUrl);
   await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }));
@@ -223,7 +252,7 @@ async function waitForRule(browser: Browser): Promise<string> {
       awaitPromise: true,
       returnByValue: true,
     });
-    if ((answer.result?.result?.value ?? 0) > 0) {
+    if ((answer.result?.result?.value ?? 0) >= 2) {
       socket.close();
       return worker.id;
     }
@@ -688,8 +717,8 @@ try {
   // so the pages are quietened first.
   await page.goto('about:blank');
   const workers = async () =>
-    ((await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json()) as TargetListItem[]).filter((target) =>
-      target.url.endsWith('/background.js'),
+    ((await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json()) as TargetListItem[]).filter(
+      (target) => target.url === `chrome-extension://${id}/background.js`,
     );
   for (let i = 0; i < 6 && (await workers()).length > 0; i++) {
     for (const running of await workers()) await fetch(`http://127.0.0.1:${browser.port}/json/close/${running.id}`);
@@ -743,6 +772,95 @@ try {
   check('the extension opens it anyway, recognised by content type', throughType.pages > 1 && throughType.text > 0, JSON.stringify(throughType));
 
   await intercepted.screenshot(path.join(here, 'out', 'extension.png'));
+  await intercepted.close();
+
+  /* --------------------------------------- clicking links & Back navigation */
+
+  const clickAndGoBack = async (linkId: string): Promise<{ opened: string; hash: string; page: number; backTo: string }> => {
+    const tab = await browser.newPage();
+    await tab.setViewport(1280, 900);
+    await tab.goto(`${bareOrigin}/index`);
+    const rect = await tab.evaluate(`(() => {
+      const r = document.getElementById(${JSON.stringify(linkId)}).getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`) as { x: number; y: number };
+    await tab.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+    await tab.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+    await tab.waitFor(
+      () =>
+        location.protocol === 'chrome-extension:' &&
+        ((document.getElementById('app') as HTMLIFrameElement | null)?.src ?? '').startsWith('http'),
+      { label: `viewer tab after clicking #${linkId}`, timeout: 20000 },
+    );
+    const drawnPage = await waitInFrame(
+      browser,
+      () => {
+        const v = window.webpdf?.viewer?.();
+        return (v?.preparedPages.length ?? 0) > 0 && v?.pageElement(v.preparedPages[0]) ? v.place().page : 0;
+      },
+      { label: `rendered page after clicking #${linkId}` },
+    );
+    const state = await tab.evaluate(() => ({ opened: location.href, hash: location.hash }));
+    await tab.evaluate(() => history.back());
+    const backTo = await tab
+      .waitFor(() => (location.href.endsWith('/index') ? location.href : ''), { label: `one Back click from #${linkId}`, timeout: 10000 })
+      .catch(async () => await tab.evaluate(() => location.href));
+    await tab.close();
+    return { opened: state.opened, hash: state.hash, page: drawnPage, backTo };
+  };
+
+  const dotLink = await clickAndGoBack('dotpdf');
+  check(
+    'clicking a .pdf link opens the viewer and one Back returns to the page',
+    dotLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) && dotLink.hash === '#page=3' && dotLink.backTo === `${bareOrigin}/index`,
+    JSON.stringify(dotLink),
+  );
+
+  const noExtLink = await clickAndGoBack('nopdf');
+  check(
+    'clicking a non-.pdf PDF link preserves #page and one Back returns to the page',
+    noExtLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      noExtLink.hash === '#page=4' &&
+      noExtLink.page === 4 &&
+      noExtLink.backTo === `${bareOrigin}/index`,
+    JSON.stringify(noExtLink),
+  );
+
+  const redirLink = await clickAndGoBack('redir');
+  check(
+    'clicking a 302 redirect to a PDF opens the viewer and one Back returns to the page',
+    redirLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) && redirLink.backTo === `${bareOrigin}/index`,
+    JSON.stringify(redirLink),
+  );
+
+  // Content-Disposition: attachment must still be left to Chrome's download path.
+  await browser.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+  const attachTab = await browser.newPage();
+  await attachTab.setViewport(1280, 900);
+  await attachTab.goto(`${bareOrigin}/index`);
+  const attachRect = await attachTab.evaluate(() => {
+    const r = (document.getElementById('attach') as HTMLElement).getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  });
+  await attachTab.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: attachRect.x, y: attachRect.y, button: 'left', clickCount: 1 });
+  await attachTab.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: attachRect.x, y: attachRect.y, button: 'left', clickCount: 1 });
+  await sleep(800);
+  const attachHref = await attachTab.evaluate(() => location.href);
+  check('an attachment PDF link is not hijacked into the viewer', attachHref === `${bareOrigin}/index`, attachHref);
+  await attachTab.close();
+
+  // Stopping the service worker must still redirect a non-.pdf link and return on one Back.
+  for (let i = 0; i < 6 && (await workers()).length > 0; i++) {
+    for (const running of await workers()) await fetch(`http://127.0.0.1:${browser.port}/json/close/${running.id}`);
+    await sleep(600);
+  }
+  const coldNoExt = await clickAndGoBack('nopdf');
+  check(
+    'with the worker stopped, a non-.pdf PDF link still opens and one Back returns',
+    coldNoExt.opened.startsWith(`chrome-extension://${id}/viewer.html`) && coldNoExt.backTo === `${bareOrigin}/index`,
+    JSON.stringify(coldNoExt),
+  );
+
   await browser.close();
 
   /* ------------------------------------------- a viewer that moved on */

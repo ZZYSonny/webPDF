@@ -1,6 +1,6 @@
 {
   "name": "webpdf",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Read PDFs in the browser: a Rust core that renders pages to SVG with real text, and the viewer that draws them",
