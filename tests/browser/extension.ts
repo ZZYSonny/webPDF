@@ -776,7 +776,9 @@ try {
 
   /* --------------------------------------- clicking links & Back navigation */
 
-  const clickAndGoBack = async (linkId: string): Promise<{ opened: string; hash: string; page: number; backTo: string }> => {
+  const clickAndGoBack = async (
+    linkId: string,
+  ): Promise<{ opened: string; hash: string; page: number; backTo: string; forwardTo: string; backAfterForward: string }> => {
     const tab = await browser.newPage();
     await tab.setViewport(1280, 900);
     await tab.goto(`${bareOrigin}/index`);
@@ -805,31 +807,63 @@ try {
     const backTo = await tab
       .waitFor(() => (location.href.endsWith('/index') ? location.href : ''), { label: `one Back click from #${linkId}`, timeout: 10000 })
       .catch(async () => await tab.evaluate(() => location.href));
+
+    // Back -> Forward -> Back must also return cleanly in one step without pushing a duplicate viewer entry.
+    await tab.evaluate(() => history.forward());
+    await tab.waitFor(
+      () =>
+        location.protocol === 'chrome-extension:' &&
+        ((document.getElementById('app') as HTMLIFrameElement | null)?.src ?? '').startsWith('http'),
+      { label: `viewer tab after Forward to #${linkId}`, timeout: 20000 },
+    );
+    await waitInFrame(
+      browser,
+      () => {
+        const v = window.webpdf?.viewer?.();
+        return (v?.preparedPages.length ?? 0) > 0 && !!v?.pageElement(v.preparedPages[0]);
+      },
+      { label: `rendered page after Forward to #${linkId}` },
+    );
+    const forwardTo = await tab.evaluate(() => location.href);
+    await tab.evaluate(() => history.back());
+    const backAfterForward = await tab
+      .waitFor(() => (location.href.endsWith('/index') ? location.href : ''), { label: `Back after Forward from #${linkId}`, timeout: 10000 })
+      .catch(async () => await tab.evaluate(() => location.href));
+
     await tab.close();
-    return { opened: state.opened, hash: state.hash, page: drawnPage, backTo };
+    return { opened: state.opened, hash: state.hash, page: drawnPage, backTo, forwardTo, backAfterForward };
   };
 
   const dotLink = await clickAndGoBack('dotpdf');
   check(
-    'clicking a .pdf link opens the viewer and one Back returns to the page',
-    dotLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) && dotLink.hash === '#page=3' && dotLink.backTo === `${bareOrigin}/index`,
+    'clicking a .pdf link opens the viewer and Back / Forward / Back returns to the page',
+    dotLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      dotLink.hash === '#page=3' &&
+      dotLink.backTo === `${bareOrigin}/index` &&
+      dotLink.forwardTo.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      dotLink.backAfterForward === `${bareOrigin}/index`,
     JSON.stringify(dotLink),
   );
 
   const noExtLink = await clickAndGoBack('nopdf');
   check(
-    'clicking a non-.pdf PDF link preserves #page and one Back returns to the page',
+    'clicking a non-.pdf PDF link preserves #page and Back / Forward / Back returns to the page',
     noExtLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) &&
       noExtLink.hash === '#page=4' &&
       noExtLink.page === 4 &&
-      noExtLink.backTo === `${bareOrigin}/index`,
+      noExtLink.backTo === `${bareOrigin}/index` &&
+      noExtLink.forwardTo.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      noExtLink.backAfterForward === `${bareOrigin}/index`,
     JSON.stringify(noExtLink),
   );
 
   const redirLink = await clickAndGoBack('redir');
   check(
-    'clicking a 302 redirect to a PDF opens the viewer and one Back returns to the page',
-    redirLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) && redirLink.backTo === `${bareOrigin}/index`,
+    'clicking a 302 redirect to a PDF opens the viewer and Back / Forward / Back returns to the page',
+    redirLink.opened.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      redirLink.backTo === `${bareOrigin}/index` &&
+      redirLink.forwardTo.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      redirLink.backAfterForward === `${bareOrigin}/index`,
     JSON.stringify(redirLink),
   );
 
@@ -856,8 +890,11 @@ try {
   }
   const coldNoExt = await clickAndGoBack('nopdf');
   check(
-    'with the worker stopped, a non-.pdf PDF link still opens and one Back returns',
-    coldNoExt.opened.startsWith(`chrome-extension://${id}/viewer.html`) && coldNoExt.backTo === `${bareOrigin}/index`,
+    'with the worker stopped, a non-.pdf PDF link still opens and Back / Forward / Back returns',
+    coldNoExt.opened.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      coldNoExt.backTo === `${bareOrigin}/index` &&
+      coldNoExt.forwardTo.startsWith(`chrome-extension://${id}/viewer.html`) &&
+      coldNoExt.backAfterForward === `${bareOrigin}/index`,
     JSON.stringify(coldNoExt),
   );
 

@@ -76,7 +76,7 @@ function el<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
-const app = el<HTMLIFrameElement>('app');
+let app: HTMLIFrameElement | null = null;
 const loading = el('loading');
 const loadingBar = el('loading-bar');
 const note = el('note');
@@ -145,15 +145,24 @@ async function attach(viewer: Viewer): Promise<Window> {
   // An absolute URL - the published site, or wherever this build points. The
   // origin it ends up on is the origin the messages go back to.
   booted = { ...viewer, app: new URL(viewer.app, location.href).href };
-  app.src = withHost(booted.app);
   return await new Promise<Window>((resolve, reject) => {
+    // Create `#app` with `src` assigned before DOM insertion: mutating `src` on
+    // an already-connected static iframe after `load` (or on Back -> Forward
+    // history restoration) pushes a duplicate entry into Chromium's session history.
+    const iframe = document.createElement('iframe');
+    iframe.id = 'app';
+    iframe.title = 'The document';
+    iframe.allow = 'clipboard-read; clipboard-write';
+    iframe.referrerPolicy = 'no-referrer';
+    iframe.src = withHost(booted.app);
+
     const give_up = window.setTimeout(() => {
       window.removeEventListener('message', onHello);
       reject(new Error(`the viewer at ${viewer.app} did not answer`));
     }, HELLO_MS);
     const onHello = (event: MessageEvent): void => {
       const message = event.data as { wpdf?: string; kind?: string; bridge?: unknown; accepts?: unknown } | null;
-      if (event.source !== app.contentWindow || message?.wpdf !== 'host' || message.kind !== 'hello') return;
+      if (event.source !== iframe.contentWindow || message?.wpdf !== 'host' || message.kind !== 'hello') return;
       window.clearTimeout(give_up);
       window.removeEventListener('message', onHello);
 
@@ -185,6 +194,9 @@ async function attach(viewer: Viewer): Promise<Window> {
       resolve(frame);
     };
     window.addEventListener('message', onHello);
+    app?.remove();
+    app = iframe;
+    document.body.prepend(iframe);
   });
 }
 
@@ -324,7 +336,7 @@ function nameOfUrl(url: string): string {
  * page count.
  */
 function onFrameMessage(event: MessageEvent): void {
-  if (event.source !== app.contentWindow) return;
+  if (!app || event.source !== app.contentWindow) return;
   const message = event.data as { wpdf?: string; kind?: string; [k: string]: unknown } | null;
   if (!message || message.wpdf !== 'host') return;
 
@@ -368,7 +380,7 @@ function onFrameMessage(event: MessageEvent): void {
  */
 function focusFrame(): void {
   try {
-    app.focus();
+    app?.focus();
   } catch {
     /* nothing to focus yet */
   }

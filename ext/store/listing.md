@@ -1,7 +1,7 @@
 # Chrome Web Store listing
 
 Everything the store asks for, ready to paste. The package is
-`dist/ext/webpdf-0.1.1.zip`; this directory is the listing around it: the icon,
+`dist/ext/webpdf-0.1.2.zip`; this directory is the listing around it: the icon,
 the screenshots, the two promotional tiles, and the words.
 
 The store item is **webPDF**, id `mfbmigolccdnfnklinknapcnoigdbefk` (the store
@@ -155,7 +155,7 @@ CSP: script-src 'self' 'wasm-unsafe-eval'
 
 webPDF declares only the shared core, with no content scripts at all:
 
-| | PDF Viewer 4.6.129 | webPDF 0.1.1 |
+| | PDF Viewer 4.6.129 | webPDF 0.1.2 |
 | --- | --- | --- |
 | `<all_urls>` host permission | yes | yes |
 | `declarativeNetRequestWithHostAccess` | yes | yes |
@@ -203,7 +203,7 @@ URL resolves.
 npm run build:extension
 ```
 
-writes `dist/ext/webpdf/` and `dist/ext/webpdf-0.1.1.zip`. Upload the **zip**,
+writes `dist/ext/webpdf/` and `dist/ext/webpdf-0.1.2.zip`. Upload the **zip**,
 never a `.crx`; the package deliberately has no manifest `key`, because the store
-assigns the id itself. If the store says version `0.1.1` already exists, raise
+assigns the id itself. If the store says version `0.1.2` already exists, raise
 `version` in `package.json`, rebuild, and upload the new zip.

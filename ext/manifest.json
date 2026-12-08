@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "webPDF",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Read PDFs in the browser as SVG pages with real, selectable text.",
   "minimum_chrome_version": "115",
   "background": {

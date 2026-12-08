@@ -18,12 +18,8 @@
     <link rel="stylesheet" href="viewer.css" />
   </head>
   <body>
-    <iframe
-      id="app"
-      title="The document"
-      allow="clipboard-read; clipboard-write"
-      referrerpolicy="no-referrer"
-    ></iframe>
+    <!-- `#app` is created dynamically by `viewer.js` with `src` set before DOM
+         insertion, so Back -> Forward reloads never push an extra session-history entry. -->
 
     <!-- How far the document has been fetched: the only thing worth showing
          while there is nothing to read yet. -->
