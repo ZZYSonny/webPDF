@@ -9,17 +9,30 @@ use webpdf_core::Core;
 
 #[derive(Default)]
 struct Probe {
-    draws: Vec<(String, u32, i32)>,
+    fonts: Vec<mupdf::Font>,
+    by_ptr: HashMap<usize, usize>,
+    draws: Vec<(String, usize, u32, i32)>,
 }
 
 impl NativeDevice for Probe {
     fn fill_text(&mut self, text: &Text, _c: Matrix, _cs: &Colorspace, _co: &[f32], _a: f32, _p: ColorParams) {
         for span in text.spans() {
-            let name = span.font().name().to_string();
+            let font = span.font();
+            let name = font.name().to_string();
+            let ptr = webpdf_core::ffi::font_ptr(&font);
+            let font_idx = match self.by_ptr.get(&ptr) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = self.fonts.len();
+                    self.fonts.push(font);
+                    self.by_ptr.insert(ptr, idx);
+                    idx
+                }
+            };
             for item in span.items() {
                 let gid = item.gid();
                 if gid < 0 { continue; }
-                self.draws.push((name.clone(), gid as u32, item.ucs()));
+                self.draws.push((name.clone(), font_idx, gid as u32, item.ucs()));
             }
         }
     }
@@ -42,21 +55,25 @@ fn main() {
 
     let doc = Document::from_bytes(&bytes, "application/pdf").unwrap();
     let page = PdfPage::try_from(doc.load_page(page_no).unwrap()).unwrap();
-    let entries = core.plan_for_probe().page_entries(&page);
     let probe = Rc::new(RefCell::new(Probe::default()));
     {
         let dev = Device::from_native(probe.clone()).unwrap();
         page.run(&dev, &Matrix::IDENTITY).unwrap();
     }
     let p = probe.borrow();
+    let entries: Vec<Option<usize>> = p
+        .fonts
+        .iter()
+        .map(|f| core.plan_for_probe().entry_for_font(f))
+        .collect();
 
-    let mut by_font: HashMap<String, (usize, usize, Vec<(u32, i32)>)> = HashMap::new();
-    for (name, gid, ucs) in &p.draws {
-        let slot = by_font.entry(name.clone()).or_insert((0, 0, Vec::new()));
+    let mut by_font: HashMap<(String, Option<usize>), (usize, usize, Vec<(u32, i32)>)> = HashMap::new();
+    for (name, font_idx, gid, ucs) in &p.draws {
+        let entry = entries[*font_idx];
+        let slot = by_font.entry((name.clone(), entry)).or_insert((0, 0, Vec::new()));
         slot.0 += 1;
-        let missing = entries
-            .get(name)
-            .and_then(|e| core.plan_for_probe().face_for(*e))
+        let missing = entry
+            .and_then(|e| core.plan_for_probe().face_for(e))
             .map(|f| !f.code_of.contains_key(gid) && !f.letters_of.contains_key(gid))
             .unwrap_or(true);
         if missing {
@@ -66,8 +83,7 @@ fn main() {
     }
     let mut names: Vec<_> = by_font.iter().collect();
     names.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
-    for (name, (total, missing, gids)) in names {
-        let entry = entries.get(name);
+    for ((name, entry), (total, missing, gids)) in names {
         println!("{name:32} drawn {total:5} missing {missing:4} entry {entry:?}");
         if *missing > 0 {
             let mut sorted = gids.clone();

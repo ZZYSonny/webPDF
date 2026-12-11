@@ -155,6 +155,13 @@ impl Default for Digest {
     }
 }
 
+/// Content-addressed identifier for a byte buffer (e.g. an embedded font program).
+pub fn buffer_digest(bytes: &[u8]) -> String {
+    let mut digest = Digest::new();
+    digest.bytes(bytes);
+    format!("{}|{}", bytes.len(), digest.name())
+}
+
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64, which is the shape a `data:` URL wants.

@@ -50,32 +50,46 @@ pub struct Program {
     pub name: String,
     pub key: ProgramKey,
     pub bytes: Vec<u8>,
-    /// The identity below, worked out where the bytes were read.
-    id: String,
+    buffer_id: String,
+    cff_buffer_id: Option<String>,
 }
 
 impl Program {
-    /// An identity for a program that two pages of the same document agree on.
-    ///
-    /// Content-addressed, because that is what a family name has to be: two
-    /// subsets are the same font exactly when their bytes are, and the subset
-    /// prefix a producer chose is not evidence either way.
-    ///
-    /// Computed once, when the program is read, and not on every page that draws
-    /// the font: the hash is over the whole program, and a page of a
-    /// specification names as much as a megabyte of it.
-    pub fn id(&self) -> &str {
-        &self.id
+    /// Content-addressed digest of the embedded stream bytes.
+    pub fn buffer_id(&self) -> &str {
+        &self.buffer_id
+    }
+
+    /// Content-addressed digest of the extracted `CFF ` subtable when the stream is an `OTTO` OpenType font.
+    pub fn cff_buffer_id(&self) -> Option<&str> {
+        self.cff_buffer_id.as_deref()
     }
 }
 
-fn program_id(key: ProgramKey, bytes: &[u8]) -> String {
-    let mut hash: u32 = 0x811c9dc5;
-    for byte in bytes {
-        hash ^= *byte as u32;
-        hash = hash.wrapping_mul(0x01000193);
+/// Extract the `CFF ` table slice from an `OTTO` OpenType font, matching MuPDF's `pdf_extract_cff_subtable`.
+fn extract_cff_subtable(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() <= 12 || &bytes[0..4] != b"OTTO" {
+        return None;
     }
-    format!("{}|{}|{:x}", key.as_str(), bytes.len(), hash)
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let table_dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
+    if table_dir_end > bytes.len() {
+        return None;
+    }
+    for i in 0..num_tables {
+        let record = &bytes[12 + i * 16..12 + (i + 1) * 16];
+        if &record[0..4] == b"CFF " {
+            let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as usize;
+            let length =
+                u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as usize;
+            let end = offset.checked_add(length)?;
+            if end <= bytes.len() {
+                return Some(&bytes[offset..end]);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /* ------------------------------------------------------------------ */
@@ -157,34 +171,6 @@ pub fn page_fonts(
             cache.insert(key, Rc::clone(&resource));
         }
         out.push(resource);
-    }
-    out
-}
-
-/// Every font program a page's dictionaries carry, by the name MuPDF reports for
-/// the font.
-///
-/// A font resource can be a Type 0 font whose descendant carries the descriptor,
-/// which is the usual shape for a CID font, so both are followed. The first
-/// program found under a name wins: that is the one FreeType would read.
-pub fn programs_of(fonts: &[Rc<FontResource>]) -> HashMap<String, Rc<Program>> {
-    let mut out: HashMap<String, Rc<Program>> = HashMap::new();
-    for resource in fonts {
-        let Some(program) = &resource.program else {
-            continue;
-        };
-        if program.name.is_empty() {
-            continue;
-        }
-        out.entry(program.name.clone())
-            .or_insert_with(|| Rc::clone(program));
-        // A PDF that names `/FontName` differently from `/BaseFont` - which
-        // happens with a subset - would otherwise have a font no page could be
-        // paired with, so the base name is offered as well.
-        if !resource.base.is_empty() {
-            out.entry(resource.base.clone())
-                .or_insert_with(|| Rc::clone(program));
-        }
     }
     out
 }
@@ -586,8 +572,16 @@ impl Dictionary {
         ] {
             if let Some(reference) = get(&descriptor, key.as_str()) {
                 if let Ok(bytes) = reference.read_stream() {
-                    let id = program_id(key, &bytes);
-                    return Some(Program { name, key, bytes, id });
+                    let buffer_id = crate::util::buffer_digest(&bytes);
+                    let cff_buffer_id =
+                        extract_cff_subtable(&bytes).map(crate::util::buffer_digest);
+                    return Some(Program {
+                        name,
+                        key,
+                        bytes,
+                        buffer_id,
+                        cff_buffer_id,
+                    });
                 }
             }
         }
@@ -725,56 +719,55 @@ pub struct FontEncoding {
     pub letters: HashMap<u32, String>,
 }
 
-/// Read the letters every font on a page names, by `/BaseFont`.
-///
-/// `programs` is the same map the walk built its fonts from, so a dictionary is
-/// only asked about glyph ids when the plan actually has that program in hand: a
-/// font the page draws through a substituted face has no ids this could speak
-/// about, and reading another font's names into them would be worse than saying
-/// nothing.
+/// Read the letters every font on a page names, keyed by program buffer digest.
 ///
 /// `cache` belongs to the caller and is keyed by the font resource's indirect
 /// object, so a document that draws one font on a thousand pages parses it once.
-/// The encodings are handed back shared, because a page asks for the same one on
-/// every page it appears: a copy per page would copy a map per font per page.
+/// The encodings are keyed by both the full stream digest and any extracted
+/// OpenType CFF subtable digest so lookups from MuPDF's `fz_font->buffer` match.
 pub fn page_encodings(
     fonts: &[Rc<FontResource>],
-    programs: &HashMap<String, Rc<Program>>,
     cache: &mut HashMap<i32, Rc<FontEncoding>>,
-) -> HashMap<String, Rc<FontEncoding>> {
-    let mut out = HashMap::new();
+) -> HashMap<String, HashMap<u32, String>> {
+    let mut out: HashMap<String, HashMap<u32, String>> = HashMap::new();
     for resource in fonts {
-        if resource.base.is_empty() {
+        let Some(program) = &resource.program else {
             continue;
-        }
+        };
         let encoding = match resource.key.and_then(|key| cache.get(&key)) {
             Some(hit) => Rc::clone(hit),
             None => {
-                let known = programs.get(&resource.base).map(|p| &**p);
-                let read = Rc::new(read_font_encoding(resource, known));
+                let read = Rc::new(read_font_encoding(resource));
                 if let Some(key) = resource.key {
                     cache.insert(key, Rc::clone(&read));
                 }
                 read
             }
         };
-        out.entry(encoding.name.clone()).or_insert(encoding);
+        if encoding.letters.is_empty() {
+            continue;
+        }
+        let merge = |target: &mut HashMap<u32, String>| {
+            for (gid, text) in &encoding.letters {
+                target.entry(*gid).or_insert_with(|| text.clone());
+            }
+        };
+        merge(out.entry(program.buffer_id().to_string()).or_default());
+        if let Some(cff_id) = program.cff_buffer_id() {
+            merge(out.entry(cff_id.to_string()).or_default());
+        }
     }
     out
 }
 
 /// One font dictionary, read for the letters it names.
-fn read_font_encoding(resource: &FontResource, known: Option<&Program>) -> FontEncoding {
+fn read_font_encoding(resource: &FontResource) -> FontEncoding {
     let name = resource.base.clone();
     let mut letters: HashMap<u32, String> = HashMap::new();
     let Some(dictionary) = Dictionary::of(&resource.object) else {
         return FontEncoding { name, letters };
     };
-    // The walk's own program is the authority on glyph ids; a program read out of
-    // this dictionary is used when the walk has none, which is the case for a
-    // font that lives in a Form XObject's resources and nowhere else.
-    let fallback = resource.program.clone();
-    let program = known.or(fallback.as_deref());
+    let program = resource.program.as_deref();
     let Some(glyphs) = dictionary.names(program) else {
         return FontEncoding { name, letters };
     };

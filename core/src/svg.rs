@@ -358,8 +358,10 @@ struct Held {
 /// to be `'static` to do it.
 pub struct SvgDevice {
     plan: Rc<Plan>,
-    /// MuPDF's name for a font -> the plan entry that draws it.
-    fonts: Rc<HashMap<String, usize>>,
+    /// Memoized `fz_font` pointer -> plan entry for this page render.
+    font_cache: HashMap<usize, Option<usize>>,
+    /// Keeps `mupdf::Font` handles alive for the page run so `font_cache` pointer keys cannot dangle.
+    font_handles: Vec<mupdf::Font>,
     /// The characters the text device read, by position.
     chars: Rc<CharGrid>,
     /// The spaces to write back, in the order the text device reported them.
@@ -445,7 +447,6 @@ fn trace_at(point: &Option<(Option<f32>, f32)>, x: f32, y: f32) -> bool {
 impl SvgDevice {
     pub fn new(
         plan: Rc<Plan>,
-        fonts: Rc<HashMap<String, usize>>,
         chars: Rc<CharGrid>,
         marks: &[SpaceMark],
         page: (f32, f32),
@@ -467,7 +468,8 @@ impl SvgDevice {
         }
         Self {
             plan,
-            fonts,
+            font_cache: HashMap::new(),
+            font_handles: Vec::new(),
             chars,
             marks: marks.to_vec(),
             mark_cells,
@@ -729,6 +731,17 @@ impl SvgDevice {
         self.path_element(outline, m, paint, false, None);
     }
 
+    fn entry_for(&mut self, font: mupdf::Font) -> Option<usize> {
+        let ptr = crate::ffi::font_ptr(&font);
+        if let Some(&entry) = self.font_cache.get(&ptr) {
+            return entry;
+        }
+        let entry = self.plan.entry_for_font(&font);
+        self.font_cache.insert(ptr, entry);
+        self.font_handles.push(font);
+        entry
+    }
+
     /// Every glyph of a text object, as outlines: the fallback for a glyph no
     /// face can be promised for.
     fn text_outlines(&mut self, text: &Text, ctm: &Matrix, paint: &str, stroke: Option<&StrokeState>) {
@@ -779,7 +792,7 @@ impl SvgDevice {
         for span in text.spans() {
             let font = span.font();
             let trm = span.trm();
-            let entry = self.fonts.get(font.name()).copied();
+            let entry = self.entry_for(span.font());
             for item in span.items() {
                 let gid = item.gid();
                 if gid < 0 {
@@ -2158,11 +2171,9 @@ pub fn render_page_svg(
     // written.
     let chars = crate::text::page_chars(&page)?;
     let marks = crate::text::space_marks(&chars);
-    let fonts = plan.page_entries(&page);
 
     let device = Rc::new(RefCell::new(SvgDevice::new(
         Rc::clone(&plan),
-        Rc::new(fonts),
         Rc::new(CharGrid::new(&chars)),
         &marks,
         (width, height),
@@ -2201,7 +2212,8 @@ impl SvgDevice {
     fn take(&mut self) -> Self {
         Self {
             plan: Rc::clone(&self.plan),
-            fonts: Rc::clone(&self.fonts),
+            font_cache: std::mem::take(&mut self.font_cache),
+            font_handles: std::mem::take(&mut self.font_handles),
             chars: Rc::clone(&self.chars),
             marks: std::mem::take(&mut self.marks),
             mark_cells: std::mem::take(&mut self.mark_cells),
@@ -2273,7 +2285,6 @@ mod tests {
         };
         SvgDevice::new(
             Rc::new(Plan::new()),
-            Rc::new(HashMap::new()),
             Rc::new(CharGrid::new(&chars)),
             &[],
             (400.0, 300.0),
@@ -2460,7 +2471,6 @@ mod tests {
         };
         let mut device = SvgDevice::new(
             Rc::new(Plan::new()),
-            Rc::new(HashMap::new()),
             Rc::new(CharGrid::new(&[])),
             &[],
             (400.0, 300.0),

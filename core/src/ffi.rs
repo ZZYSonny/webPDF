@@ -26,7 +26,7 @@
 use std::ptr;
 use std::slice;
 
-use mupdf::{ColorParams, Context, Function, Image, Matrix, Path, Rect, Shade};
+use mupdf::{ColorParams, Context, Font, Function, Image, Matrix, Path, Rect, Shade};
 
 use mupdf_sys as sys;
 
@@ -88,6 +88,88 @@ handle_pointer!(
     Path,
     *mut sys::fz_path
 );
+
+handle_pointer!(
+    /// The `fz_font` behind a `Font`.
+    font_pointer,
+    Font,
+    *mut sys::fz_font
+);
+
+/// Raw `fz_font` pointer address for ephemeral per-page memoization while the `Font` handle stays pinned.
+pub fn font_ptr(font: &Font) -> usize {
+    font_pointer(font) as usize
+}
+
+/// Borrow the raw font program buffer attached to an `fz_font`, if any.
+unsafe fn buffer_bytes<'a>(raw: *mut sys::fz_font) -> Option<&'a [u8]> {
+    if raw.is_null() {
+        return None;
+    }
+    let buf = unsafe { (*raw).buffer };
+    if buf.is_null() {
+        return None;
+    }
+    let mut data: *mut u8 = ptr::null_mut();
+    let len = unsafe { sys::fz_buffer_storage(ctx(), buf, &mut data) };
+    if data.is_null() || len == 0 {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(data, len) })
+    }
+}
+
+/// Content-addressed digest of a font's underlying buffer, if present.
+pub fn font_buffer_id(font: &Font) -> Option<String> {
+    let raw = font_pointer(font);
+    unsafe { buffer_bytes(raw) }.map(crate::util::buffer_digest)
+}
+
+/// Deterministic identity key distinguishing distinct font programs, subfonts, style flags, and substitute widths.
+pub fn font_key(font: &Font) -> String {
+    let raw = font_pointer(font);
+    if raw.is_null() {
+        return format!("named\u{0}{}", font.name());
+    }
+    let (flags, subfont, buf_id) = unsafe {
+        let flags = (*raw).flags;
+        let subfont = (*raw).subfont;
+        let buf_id = buffer_bytes(raw).map(crate::util::buffer_digest);
+        (flags, subfont, buf_id)
+    };
+    let is_substitute = flags.ft_substitute() != 0;
+    let fake_bold = flags.fake_bold() != 0;
+    let fake_italic = flags.fake_italic() != 0;
+    let ft_stretch = flags.ft_stretch() != 0;
+    let style_bits: u32 =
+        (fake_bold as u32) | ((fake_italic as u32) << 1) | ((ft_stretch as u32) << 2);
+
+    if !is_substitute {
+        if let Some(id) = buf_id {
+            return format!("buf|{subfont}|{style_bits}|{id}");
+        }
+        return format!("named\u{0}{}", font.name());
+    }
+
+    let width_sig = unsafe {
+        if ft_stretch && !(*raw).width_table.is_null() && (*raw).width_count > 0 {
+            let mut digest = crate::util::Digest::new();
+            digest.u32((*raw).width_default as i32 as u32);
+            let table = slice::from_raw_parts((*raw).width_table, (*raw).width_count as usize);
+            for &w in table {
+                digest.u32(w as i32 as u32);
+            }
+            digest.name()
+        } else {
+            String::new()
+        }
+    };
+    format!(
+        "sub|{}|{subfont}|{style_bits}|{}|{width_sig}",
+        font.name(),
+        buf_id.as_deref().unwrap_or("")
+    )
+}
 
 /// The box a path occupies under a transform, with no stroke widening it.
 ///

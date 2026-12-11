@@ -35,9 +35,7 @@ use mupdf::{
 };
 
 use super::build::{build_font, Cmd, Ligature, OutlineGlyph, PUA_BASE, PUA_LIMIT};
-use super::program::{
-    font_objects, page_encodings, page_fonts, programs_of, FontEncoding, FontResource, Program,
-};
+use super::program::{page_encodings, page_fonts, FontEncoding, FontResource};
 use crate::util::{base64, char_count, Digest, OrderedMap};
 
 /// A built face, and everything a host needs to install it.
@@ -108,9 +106,13 @@ pub struct CompiledFace {
 
 /// A font a page drew with, as the display list sees it.
 struct FontUse {
+    key: String,
+    buffer_id: Option<String>,
     name: String,
-    /// The handle, for the fonts that have no program to draw from.
+    /// The handle, held for drawing glyphs out of MuPDF / FreeType.
     font: Font,
+    /// Additional `Font` handles sharing the same `key` kept alive for the page run so `by_ptr` stays valid.
+    kept: Vec<Font>,
     /// Every gid the page drew from this font, once, in the order they were met.
     /// A page draws the same letter thousands of times and the plan wants each
     /// glyph once, so the membership is kept beside the list rather than
@@ -131,7 +133,6 @@ struct FontUse {
 struct Entry {
     key: String,
     name: String,
-    program: Option<Rc<Program>>,
     /// gid -> the outline in em units, or `None` for a glyph that is blank.
     outlines: HashMap<u32, Option<Vec<Cmd>>>,
     /// Every gid the document drew from this font, codes or not.
@@ -349,51 +350,10 @@ impl Plan {
         })
     }
 
-    /// The plan's entry for every font a page can draw with, by the name MuPDF
-    /// reports for it.
-    ///
-    /// This is the same pairing the per-page pipeline made: a font with an
-    /// embedded program is identified by the program's bytes, and one MuPDF
-    /// substituted - a base-14 face, with no program at all - by its name and
-    /// nothing else.
-    pub fn page_entries(&self, page: &PdfPage) -> HashMap<String, usize> {
-        // A read rather than a walk: this page is being drawn, and the plan's
-        // own cache of programs belongs to the walk. What this needs is the
-        // identity of each program, which is a hash of its bytes.
-        let mut cache = HashMap::new();
-        let programs = programs_of(&page_fonts(page, &mut cache));
-        let mut out = HashMap::new();
-        for font in font_objects(page) {
-            let base = font
-                .get_dict("BaseFont")
-                .ok()
-                .flatten()
-                .and_then(|o| o.as_name().ok())
-                .map(|n| String::from_utf8_lossy(&n).into_owned())
-                .unwrap_or_default();
-            let descriptor = descriptor_name(&font);
-            let program = descriptor
-                .as_ref()
-                .and_then(|name| programs.get(name))
-                .or_else(|| programs.get(&base));
-            let key = match program {
-                Some(program) => program.id().to_string(),
-                None => {
-                    let name = descriptor.clone().unwrap_or_else(|| base.clone());
-                    format!("named\u{0}{name}")
-                }
-            };
-            let Some(index) = self.by_key.get(&key).copied() else {
-                continue;
-            };
-            if !base.is_empty() {
-                out.insert(base, index);
-            }
-            if let Some(name) = descriptor {
-                out.insert(name, index);
-            }
-        }
-        out
+    /// The plan's entry for a live MuPDF font handle, keyed by program identity rather than name.
+    pub fn entry_for_font(&self, font: &Font) -> Option<usize> {
+        let key = crate::ffi::font_key(font);
+        self.by_key.get(&key).copied()
     }
 
     /* ---------------------------------------------------------------- */
@@ -458,7 +418,6 @@ impl Plan {
         // names the same fonts as the last one, and reading a font means
         // inflating its program.
         let fonts = page_fonts(&page, &mut self.resources);
-        let programs = programs_of(&fonts);
 
         let collector = Rc::new(RefCell::new(Collector::new()));
         {
@@ -470,15 +429,10 @@ impl Plan {
             Err(shared) => std::mem::take(&mut *shared.borrow_mut()),
         };
 
-        let encodings = page_encodings(&fonts, &programs, &mut self.encodings);
+        let encodings = page_encodings(&fonts, &mut self.encodings);
 
         for font in collector.fonts.iter() {
-            let program = programs.get(&font.name).cloned();
-            let key = match &program {
-                Some(program) => program.id().to_string(),
-                None => format!("named\u{0}{}", font.name),
-            };
-            let entry = self.entry_index(key, &font.name, program.clone());
+            let entry = self.entry_index(font.key.clone(), &font.name);
             let slot = &mut self.entries[entry];
 
             for gid in &font.gids {
@@ -498,10 +452,13 @@ impl Plan {
             // and then from the document's own dictionaries, in the order the
             // glyphs were drawn: the entry keeps the first page to name one, and
             // the order it keeps them in is what the face is named from.
-            let encoding = encodings.get(&font.name);
+            let encoding = font
+                .buffer_id
+                .as_deref()
+                .and_then(|id| encodings.get(id));
             for gid in &font.gids {
                 let from_code = font.ligature.get(gid);
-                let from_dictionary = encoding.and_then(|e| e.letters.get(gid));
+                let from_dictionary = encoding.and_then(|e| e.get(gid));
                 let Some(text) = from_code
                     .map(|text| *text)
                     .or_else(|| from_dictionary.map(|text| text.as_str()))
@@ -513,25 +470,22 @@ impl Plan {
                 }
             }
 
-            // A font with no program has no bytes to read, but the display list
-            // is holding the substituted face: draw the glyphs it has not drawn
-            // yet. A font *with* a program is drawn from the program at build
-            // time, where the bytes are the same for every page.
-            if program.is_none() {
-                let fresh: Vec<u32> = font
-                    .gids
-                    .iter()
-                    .copied()
-                    .filter(|gid| !slot.outlines.contains_key(gid))
-                    .collect();
-                if !fresh.is_empty() {
-                    let drawn = draw_glyphs(&font.font, &fresh);
-                    for (gid, cmds) in drawn.outlines {
-                        slot.outlines.insert(gid, cmds);
-                    }
-                    for (gid, advance) in drawn.advances {
-                        slot.advances.insert(gid, advance);
-                    }
+            // Draw any glyph outlines not yet collected from MuPDF's own `Font`
+            // handle so embedded and substituted fonts use the exact face that
+            // rendered the page.
+            let fresh: Vec<u32> = font
+                .gids
+                .iter()
+                .copied()
+                .filter(|gid| !slot.outlines.contains_key(gid))
+                .collect();
+            if !fresh.is_empty() {
+                let drawn = draw_glyphs(&font.font, &fresh);
+                for (gid, cmds) in drawn.outlines {
+                    slot.outlines.insert(gid, cmds);
+                }
+                for (gid, advance) in drawn.advances {
+                    slot.advances.insert(gid, advance);
                 }
             }
         }
@@ -540,7 +494,7 @@ impl Plan {
 
     /// The index of the entry for a font, creating it the first time the font is
     /// met.
-    fn entry_index(&mut self, key: String, name: &str, program: Option<Rc<Program>>) -> usize {
+    fn entry_index(&mut self, key: String, name: &str) -> usize {
         if let Some(index) = self.by_key.get(&key) {
             return *index;
         }
@@ -549,7 +503,6 @@ impl Plan {
         self.entries.push(Entry {
             key,
             name: name.to_string(),
-            program,
             outlines: HashMap::new(),
             seen: HashSet::new(),
             advances: HashMap::new(),
@@ -565,30 +518,9 @@ impl Plan {
         index
     }
 
-    /// Draw every glyph the document's own programs can supply and the pages did
-    /// not, then compile every face.
+    /// Compile every face.
     fn build(&mut self) {
         for index in 0..self.entries.len() {
-            if let Some(program) = self.entries[index].program.clone() {
-                let fresh: Vec<u32> = self.entries[index]
-                    .seen
-                    .iter()
-                    .copied()
-                    .filter(|gid| !self.entries[index].outlines.contains_key(gid))
-                    .collect();
-                if !fresh.is_empty() {
-                    if let Ok(font) = Font::from_bytes(&program.name, &program.bytes) {
-                        let drawn = draw_glyphs(&font, &fresh);
-                        let entry = &mut self.entries[index];
-                        for (gid, cmds) in drawn.outlines {
-                            entry.outlines.insert(gid, cmds);
-                        }
-                        for (gid, advance) in drawn.advances {
-                            entry.advances.insert(gid, advance);
-                        }
-                    }
-                }
-            }
             self.compile(index);
         }
     }
@@ -872,37 +804,6 @@ impl Plan {
     }
 }
 
-/// The `/FontName` of a font's descriptor, which is what MuPDF names a loaded
-/// font after.
-fn descriptor_name(font: &mupdf::pdf::PdfObject) -> Option<String> {
-    let subtype = font
-        .get_dict("Subtype")
-        .ok()
-        .flatten()
-        .and_then(|o| o.as_name().ok())
-        .map(|n| String::from_utf8_lossy(&n).into_owned())
-        .unwrap_or_default();
-    let descriptor = if subtype.contains("Type0") || subtype.contains("CIDFont") {
-        let mut found = None;
-        if let Some(descendants) = font.get_dict("DescendantFonts").ok().flatten() {
-            if let Ok(Some(first)) = descendants.get_array(0) {
-                found = Some(first);
-            }
-        }
-        found
-    } else {
-        font.get_dict("FontDescriptor").ok().flatten()
-    }?;
-    let name = descriptor.get_dict("FontName").ok().flatten()?;
-    let name = name.as_name().ok()?;
-    let name = String::from_utf8_lossy(&name).into_owned();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
-}
-
 /// Feed one outline command into a digest, tagged so that two commands of
 /// different kinds cannot read as one.
 fn hash_cmd(digest: &mut Digest, cmd: Cmd) {
@@ -1033,14 +934,16 @@ impl PathWalker for CmdCollector {
 #[derive(Default)]
 struct Collector {
     fonts: Vec<FontUse>,
-    by_name: HashMap<String, usize>,
+    by_ptr: HashMap<usize, usize>,
+    by_key: HashMap<String, usize>,
 }
 
 impl Collector {
     fn new() -> Self {
         Self {
             fonts: Vec::new(),
-            by_name: HashMap::new(),
+            by_ptr: HashMap::new(),
+            by_key: HashMap::new(),
         }
     }
 
@@ -1050,21 +953,34 @@ impl Collector {
             // callback - which is what lets the walk draw its missing glyphs once
             // the page has been interpreted.
             let font = span.font();
-            let name = font.name().to_string();
-            let font_id = match self.by_name.get(&name) {
+            let ptr = crate::ffi::font_ptr(&font);
+            let font_id = match self.by_ptr.get(&ptr) {
                 Some(id) => *id,
                 None => {
-                    let id = self.fonts.len();
-                    self.by_name.insert(name.clone(), id);
-                    self.fonts.push(FontUse {
-                        name,
-                        font,
-                        gids: Vec::new(),
-                        present: HashSet::new(),
-                        codes: OrderedMap::new(),
-                        ligature: OrderedMap::new(),
-                    });
-                    id
+                    let key = crate::ffi::font_key(&font);
+                    if let Some(&id) = self.by_key.get(&key) {
+                        self.by_ptr.insert(ptr, id);
+                        self.fonts[id].kept.push(font);
+                        id
+                    } else {
+                        let id = self.fonts.len();
+                        let buffer_id = crate::ffi::font_buffer_id(&font);
+                        let name = font.name().to_string();
+                        self.by_ptr.insert(ptr, id);
+                        self.by_key.insert(key.clone(), id);
+                        self.fonts.push(FontUse {
+                            key,
+                            buffer_id,
+                            name,
+                            font,
+                            kept: Vec::new(),
+                            gids: Vec::new(),
+                            present: HashSet::new(),
+                            codes: OrderedMap::new(),
+                            ligature: OrderedMap::new(),
+                        });
+                        id
+                    }
                 }
             };
             for item in span.items() {
@@ -1200,7 +1116,6 @@ mod tests {
         plan.entries.push(Entry {
             key: "test".into(),
             name: "test".into(),
-            program: None,
             outlines: HashMap::from([
                 (28, Some(vec![Cmd::Move(0.0, 0.0), Cmd::Line(0.4, 0.7)])),
                 (49, Some(vec![Cmd::Move(0.0, 0.0), Cmd::Line(0.9, 0.7)])),
@@ -1231,5 +1146,157 @@ mod tests {
             "no glyph should fall back to a private-use code: {:?}",
             entry.code_of
         );
+    }
+
+    #[test]
+    fn two_embedded_fonts_with_the_same_name_stay_separate() {
+        fn build_pdf(objects: Vec<Vec<u8>>) -> Vec<u8> {
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            let mut offsets = vec![0usize];
+            for (i, obj) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf.extend_from_slice(obj);
+                pdf.extend_from_slice(b"\nendobj\n");
+            }
+            let xref = pdf.len();
+            pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+            for offset in &offsets[1..] {
+                pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    offsets.len()
+                )
+                .as_bytes(),
+            );
+            pdf
+        }
+
+        fn stream_obj(dict_extra: &str, data: &[u8]) -> Vec<u8> {
+            let mut out = format!("<< /Length {}{} >>\nstream\n", data.len(), dict_extra).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        }
+
+        fn tounicode_cmap(code: u32, ch: char) -> Vec<u8> {
+            let body = format!(
+                "/CIDInit /ProcSet findresource begin\n\
+                 12 dict begin\n\
+                 begincmap\n\
+                 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+                 /CMapName /Adobe-Identity-UCS def\n\
+                 /CMapType 2 def\n\
+                 1 begincodespacerange\n\
+                 <0000> <FFFF>\n\
+                 endcodespacerange\n\
+                 1 beginbfchar\n\
+                 <{code:04X}> <{:04X}>\n\
+                 endbfchar\n\
+                 endcmap\n\
+                 CMapName currentdict /CMap defineresource pop\n\
+                 end\n\
+                 end\n",
+                ch as u32
+            );
+            stream_obj("", body.as_bytes())
+        }
+
+        fn as_otto(mut sfnt: Vec<u8>) -> Vec<u8> {
+            sfnt[..4].copy_from_slice(b"OTTO");
+            sfnt
+        }
+
+        let font_a = as_otto(
+            build_font(
+                &[OutlineGlyph {
+                    gid: 1,
+                    cmds: vec![
+                        Cmd::Move(0.1, 0.0),
+                        Cmd::Line(0.6, 0.0),
+                        Cmd::Line(0.6, 0.7),
+                        Cmd::Line(0.1, 0.7),
+                        Cmd::Close,
+                    ],
+                    codes: vec![b'A' as u32],
+                    advance_em: Some(0.7),
+                }],
+                &[],
+                "ABCDEF+TestFont",
+                1000,
+            )
+            .expect("font A")
+            .data,
+        );
+        let font_b = as_otto(
+            build_font(
+                &[OutlineGlyph {
+                    gid: 1,
+                    cmds: vec![
+                        Cmd::Move(0.1, 0.0),
+                        Cmd::Line(0.6, 0.0),
+                        Cmd::Line(0.35, 0.7),
+                        Cmd::Close,
+                    ],
+                    codes: vec![b'B' as u32],
+                    advance_em: Some(0.7),
+                }],
+                &[],
+                "ABCDEF+TestFont",
+                1000,
+            )
+            .expect("font B")
+            .data,
+        );
+
+        let content = b"BT /F1 18 Tf 20 100 Td <0001> Tj /F2 18 Tf 40 0 Td <0001> Tj ET";
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Resources << /Font << /F1 5 0 R /F2 9 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content),
+            // Font 1 (objects 5..8)
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+TestFont /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ABCDEF+TestFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R >>".to_vec(),
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+TestFont /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile3 13 0 R >>".to_vec(),
+            tounicode_cmap(1, 'A'),
+            // Font 2 (objects 9..12)
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+TestFont /Encoding /Identity-H /DescendantFonts [10 0 R] /ToUnicode 12 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ABCDEF+TestFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 11 0 R >>".to_vec(),
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+TestFont /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile3 14 0 R >>".to_vec(),
+            tounicode_cmap(1, 'B'),
+            // Font streams (13, 14)
+            stream_obj(" /Subtype /OpenType", &font_a),
+            stream_obj(" /Subtype /OpenType", &font_b),
+        ];
+
+        let pdf = build_pdf(objects);
+        let mut core = crate::Core::open(&pdf, "application/pdf").expect("open");
+        core.plan_fonts().expect("plan");
+        assert_eq!(core.faces().len(), 2, "two distinct font programs must yield two faces");
+
+        let opts = crate::RenderOptions {
+            embed_fonts: true,
+            ..Default::default()
+        };
+        let rendered = core.render_page(0, &opts).expect("render");
+        assert_eq!(rendered.stats.fonts, 2, "both faces used on page");
+        assert_ne!(
+            core.faces()[0].family,
+            core.faces()[1].family,
+            "families must be distinct"
+        );
+        assert!(rendered.svg.contains(&core.faces()[0].family));
+        assert!(rendered.svg.contains(&core.faces()[1].family));
+        assert!(rendered.svg.contains("A</tspan>"), "svg missing A: {}", rendered.svg);
+        assert!(rendered.svg.contains("B</tspan>"), "svg missing B: {}", rendered.svg);
+
+        let saved = core.save().expect("save");
+        let mut reopened = crate::Core::open(&saved, "application/pdf").expect("reopen");
+        reopened.plan_fonts().expect("replan");
+        let re_rendered = reopened.render_page(0, &opts).expect("rerender");
+        assert_eq!(re_rendered.svg, rendered.svg, "save/reopen must be deterministic");
     }
 }
