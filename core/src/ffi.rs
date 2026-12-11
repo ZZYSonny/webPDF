@@ -23,10 +23,10 @@
 //! every shading and every soft mask unrendered, so the members are read - but
 //! only in this file, and only through the accessors below.
 
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::slice;
 
-use mupdf::{ColorParams, Context, Font, Function, Image, Matrix, Path, Rect, Shade};
+use mupdf::{ColorParams, Context, DisplayList, Font, Function, Image, Matrix, Path, Rect, Shade};
 
 use mupdf_sys as sys;
 
@@ -96,6 +96,98 @@ handle_pointer!(
     *mut sys::fz_font
 );
 
+const _: () = {
+    assert!(std::mem::size_of::<DisplayList>() == std::mem::size_of::<*mut sys::fz_display_list>());
+    assert!(
+        std::mem::align_of::<DisplayList>() == std::mem::align_of::<*mut sys::fz_display_list>()
+    );
+};
+
+/// A prepared Type 3 glyph's display list, font matrix, and MuPDF `t3flags`.
+pub struct T3Glyph {
+    pub list: DisplayList,
+    pub matrix: Matrix,
+    pub flags: u16,
+}
+
+impl T3Glyph {
+    /// True when the Type 3 glyph (`d1`) inherits the caller's fill colour rather than
+    /// painting its own colours (`d0`).
+    pub fn is_uncolored(&self) -> bool {
+        let f = self.flags as u32;
+        (f & sys::FZ_DEVFLAG_COLOR) == 0
+            && ((f & sys::FZ_DEVFLAG_MASK) != 0
+                || (f & sys::FZ_DEVFLAG_FILLCOLOR_UNDEFINED) != 0)
+    }
+}
+
+/// Result of looking up a Type 3 glyph on a live `Font` handle.
+pub enum T3GlyphLookup {
+    /// Not a Type 3 font, `gid` is out of range, or the font has no proc for `gid`.
+    Missing,
+    /// `t3procs[gid]` exists, but its display list is null (e.g. a blank space glyph).
+    Empty,
+    /// Prepared Type 3 glyph display list ready to replay.
+    Glyph(T3Glyph),
+}
+
+/// True when `font` is a PDF Type 3 font (`t3procs` is populated).
+pub fn is_type3(font: &Font) -> bool {
+    let raw = font_pointer(font);
+    !raw.is_null() && !unsafe { (*raw).t3procs }.is_null()
+}
+
+/// Look up a Type 3 glyph's prepared display list, font matrix, and flags.
+pub fn t3_glyph(font: &Font, gid: i32) -> T3GlyphLookup {
+    let raw = font_pointer(font);
+    if raw.is_null() || gid < 0 {
+        return T3GlyphLookup::Missing;
+    }
+    let t3procs = unsafe { (*raw).t3procs };
+    if t3procs.is_null() {
+        return T3GlyphLookup::Missing;
+    }
+    let count = unsafe { (*raw).glyph_count }.clamp(0, 256);
+    if gid >= count {
+        return T3GlyphLookup::Missing;
+    }
+    let idx = gid as usize;
+    let proc_buf = unsafe { *t3procs.add(idx) };
+    if proc_buf.is_null() {
+        return T3GlyphLookup::Missing;
+    }
+    let t3lists = unsafe { (*raw).t3lists };
+    let list = if t3lists.is_null() {
+        ptr::null_mut()
+    } else {
+        unsafe { *t3lists.add(idx) }
+    };
+    if list.is_null() {
+        return T3GlyphLookup::Empty;
+    }
+    let kept = unsafe { sys::fz_keep_display_list(ctx(), list) };
+    let Some(nn) = NonNull::new(kept) else {
+        return T3GlyphLookup::Empty;
+    };
+    // SAFETY: `DisplayList` is a transparent single-field wrapper around `NonNull<fz_display_list>`
+    // whose `Drop` calls `fz_drop_display_list` on the refcount incremented by `fz_keep_display_list`.
+    let display_list: DisplayList = unsafe { std::mem::transmute(nn) };
+    let m = unsafe { (*raw).t3matrix };
+    let flags = unsafe {
+        let tf = (*raw).t3flags;
+        if tf.is_null() {
+            0
+        } else {
+            *tf.add(idx)
+        }
+    };
+    T3GlyphLookup::Glyph(T3Glyph {
+        list: display_list,
+        matrix: Matrix::new(m.a, m.b, m.c, m.d, m.e, m.f),
+        flags,
+    })
+}
+
 /// Raw `fz_font` pointer address for ephemeral per-page memoization while the `Font` handle stays pinned.
 pub fn font_ptr(font: &Font) -> usize {
     font_pointer(font) as usize
@@ -147,6 +239,35 @@ pub fn font_key(font: &Font) -> String {
     if !is_substitute {
         if let Some(id) = buf_id {
             return format!("buf|{subfont}|{style_bits}|{id}");
+        }
+        let t3procs = unsafe { (*raw).t3procs };
+        if !t3procs.is_null() {
+            let mut digest = crate::util::Digest::new();
+            let m = unsafe { (*raw).t3matrix };
+            for v in [m.a, m.b, m.c, m.d, m.e, m.f] {
+                digest.f32(v);
+            }
+            digest.end_field();
+            let count = unsafe { (*raw).glyph_count }.clamp(0, 256) as usize;
+            let t3widths = unsafe { (*raw).t3widths };
+            for gid in 0..count {
+                let buf = unsafe { *t3procs.add(gid) };
+                if buf.is_null() {
+                    continue;
+                }
+                digest.u32(gid as u32);
+                let mut data: *mut u8 = ptr::null_mut();
+                let len = unsafe { sys::fz_buffer_storage(ctx(), buf, &mut data) };
+                if !data.is_null() && len > 0 {
+                    let bytes = unsafe { slice::from_raw_parts(data, len) };
+                    digest.bytes(bytes);
+                }
+                if !t3widths.is_null() {
+                    digest.f32(unsafe { *t3widths.add(gid) });
+                }
+                digest.end_field();
+            }
+            return format!("t3|{style_bits}|{}", digest.name());
         }
         return format!("named\u{0}{}", font.name());
     }

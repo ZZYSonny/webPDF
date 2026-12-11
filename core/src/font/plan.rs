@@ -26,12 +26,13 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
 use std::rc::Rc;
 
 use mupdf::pdf::PdfPage;
 use mupdf::{
     BlendMode, ColorParams, Colorspace, Device, Document, Error, Font, Function, Image, Matrix,
-    NativeDevice, PathWalker, Rect, Shade, StrokeState, Text,
+    NativeDevice, Path, PathWalker, Rect, Shade, StrokeState, Text,
 };
 
 use super::build::{build_font, Cmd, Ligature, OutlineGlyph, PUA_BASE, PUA_LIMIT};
@@ -135,6 +136,9 @@ struct Entry {
     name: String,
     /// gid -> the outline in em units, or `None` for a glyph that is blank.
     outlines: HashMap<u32, Option<Vec<Cmd>>>,
+    /// Type 3 gids that cannot be compiled into a CFF glyph (e.g. colored `d0`,
+    /// bitmap image masks, strokes, even-odd fills) and must be replayed directly.
+    unoutlineable: HashSet<u32>,
     /// Every gid the document drew from this font, codes or not.
     seen: HashSet<u32>,
     advances: HashMap<u32, f32>,
@@ -477,7 +481,7 @@ impl Plan {
                 .gids
                 .iter()
                 .copied()
-                .filter(|gid| !slot.outlines.contains_key(gid))
+                .filter(|gid| !slot.outlines.contains_key(gid) && !slot.unoutlineable.contains(gid))
                 .collect();
             if !fresh.is_empty() {
                 let drawn = draw_glyphs(&font.font, &fresh);
@@ -486,6 +490,9 @@ impl Plan {
                 }
                 for (gid, advance) in drawn.advances {
                     slot.advances.insert(gid, advance);
+                }
+                for gid in drawn.unoutlineable {
+                    slot.unoutlineable.insert(gid);
                 }
             }
         }
@@ -504,6 +511,7 @@ impl Plan {
             key,
             name: name.to_string(),
             outlines: HashMap::new(),
+            unoutlineable: HashSet::new(),
             seen: HashSet::new(),
             advances: HashMap::new(),
             by_code: OrderedMap::new(),
@@ -863,19 +871,24 @@ pub struct Drawn {
     /// gid -> the outline, or `None` for a glyph that draws nothing.
     pub outlines: HashMap<u32, Option<Vec<Cmd>>>,
     pub advances: HashMap<u32, f32>,
+    pub unoutlineable: HashSet<u32>,
 }
 
 /// Ask MuPDF to draw every glyph, and read the paths back.
 ///
 /// `Font::outline_glyph` goes through FreeType exactly as the page's own drawing
 /// did, so the outline that comes back is the one the page would have shown -
-/// not a re-interpretation of a charstring. The path is in em units (1.0 is one
-/// em, y up), which is the space the font builder works in.
+/// not a re-interpretation of a charstring. For Type 3 fonts (`t3procs` != null),
+/// FreeType has no face, so uncolored vector glyphs are collected by replaying
+/// their prepared Type 3 display lists under `t3matrix`. The path is in em units
+/// (1.0 is one em, y up), which is the space the font builder works in.
 pub fn draw_glyphs(font: &Font, gids: &[u32]) -> Drawn {
     let mut outlines = HashMap::new();
     let mut advances = HashMap::new();
+    let mut unoutlineable = HashSet::new();
+    let is_t3 = crate::ffi::is_type3(font);
     for gid in gids {
-        if outlines.contains_key(gid) {
+        if outlines.contains_key(gid) || unoutlineable.contains(gid) {
             continue;
         }
         // MuPDF reports -1 for a glyph it could not resolve.
@@ -887,6 +900,41 @@ pub fn draw_glyphs(font: &Font, gids: &[u32]) -> Drawn {
             if advance.is_finite() && advance > 0.0 {
                 advances.insert(*gid, advance);
             }
+        }
+        if is_t3 {
+            match crate::ffi::t3_glyph(font, gid_i) {
+                crate::ffi::T3GlyphLookup::Missing => {
+                    unoutlineable.insert(*gid);
+                }
+                crate::ffi::T3GlyphLookup::Empty => {
+                    outlines.insert(*gid, None);
+                }
+                crate::ffi::T3GlyphLookup::Glyph(t3) => {
+                    if !t3.is_uncolored() {
+                        unoutlineable.insert(*gid);
+                        continue;
+                    }
+                    let collector = Rc::new(RefCell::new(T3OutlineCollector::default()));
+                    let ok = Device::from_native(collector.clone())
+                        .and_then(|dev| t3.list.run(&dev, &t3.matrix, Rect::INF))
+                        .is_ok();
+                    let collected = match Rc::try_unwrap(collector) {
+                        Ok(cell) => cell.into_inner(),
+                        Err(shared) => std::mem::take(&mut *shared.borrow_mut()),
+                    };
+                    if ok && !collected.unsupported {
+                        let cmds = if collected.cmds.is_empty() {
+                            None
+                        } else {
+                            Some(collected.cmds)
+                        };
+                        outlines.insert(*gid, cmds);
+                    } else {
+                        unoutlineable.insert(*gid);
+                    }
+                }
+            }
+            continue;
         }
         let cmds = match font.outline_glyph(gid_i) {
             Ok(Some(path)) => {
@@ -902,7 +950,219 @@ pub fn draw_glyphs(font: &Font, gids: &[u32]) -> Drawn {
         };
         outlines.insert(*gid, cmds);
     }
-    Drawn { outlines, advances }
+    Drawn {
+        outlines,
+        advances,
+        unoutlineable,
+    }
+}
+
+/// Collects simple non-zero-filled vector paths from a Type 3 glyph display list.
+#[derive(Default)]
+struct T3OutlineCollector {
+    cmds: Vec<Cmd>,
+    unsupported: bool,
+}
+
+impl NativeDevice for T3OutlineCollector {
+    fn fill_path(
+        &mut self,
+        path: &Path,
+        even_odd: bool,
+        ctm: Matrix,
+        _cs: &Colorspace,
+        _color: &[f32],
+        alpha: f32,
+        _cp: ColorParams,
+    ) {
+        if self.unsupported {
+            return;
+        }
+        if even_odd
+            || alpha < 1.0
+            || ![ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f]
+                .into_iter()
+                .all(f32::is_finite)
+        {
+            self.unsupported = true;
+            return;
+        }
+        let mut walker = TransformedCmdCollector {
+            ctm,
+            cmds: Vec::new(),
+            overflow: false,
+        };
+        if path.walk(&mut walker).is_err() || walker.overflow {
+            self.unsupported = true;
+            return;
+        }
+        self.cmds.extend(walker.cmds);
+    }
+
+    fn stroke_path(
+        &mut self,
+        _path: &Path,
+        _stroke: &StrokeState,
+        _ctm: Matrix,
+        _cs: &Colorspace,
+        _color: &[f32],
+        _alpha: f32,
+        _cp: ColorParams,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn clip_path(&mut self, _path: &Path, _even_odd: bool, _ctm: Matrix, _scissor: Rect) {
+        self.unsupported = true;
+    }
+
+    fn clip_stroke_path(
+        &mut self,
+        _path: &Path,
+        _stroke: &StrokeState,
+        _ctm: Matrix,
+        _scissor: Rect,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn fill_text(
+        &mut self,
+        _text: &Text,
+        _ctm: Matrix,
+        _cs: &Colorspace,
+        _color: &[f32],
+        _alpha: f32,
+        _cp: ColorParams,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn stroke_text(
+        &mut self,
+        _text: &Text,
+        _stroke: &StrokeState,
+        _ctm: Matrix,
+        _cs: &Colorspace,
+        _color: &[f32],
+        _alpha: f32,
+        _cp: ColorParams,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn clip_text(&mut self, _text: &Text, _ctm: Matrix, _scissor: Rect) {
+        self.unsupported = true;
+    }
+
+    fn clip_stroke_text(
+        &mut self,
+        _text: &Text,
+        _stroke: &StrokeState,
+        _ctm: Matrix,
+        _scissor: Rect,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn fill_shade(&mut self, _shade: &Shade, _ctm: Matrix, _alpha: f32, _cp: ColorParams) {
+        self.unsupported = true;
+    }
+
+    fn fill_image(&mut self, _img: &Image, _ctm: Matrix, _alpha: f32, _cp: ColorParams) {
+        self.unsupported = true;
+    }
+
+    fn fill_image_mask(
+        &mut self,
+        _img: &Image,
+        _ctm: Matrix,
+        _cs: &Colorspace,
+        _color: &[f32],
+        _alpha: f32,
+        _cp: ColorParams,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn clip_image_mask(&mut self, _img: &Image, _ctm: Matrix, _scissor: Rect) {
+        self.unsupported = true;
+    }
+
+    fn begin_mask(
+        &mut self,
+        _area: Rect,
+        _luminosity: bool,
+        _cs: &Colorspace,
+        _color: &[f32],
+        _cp: ColorParams,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn begin_group(
+        &mut self,
+        _area: Rect,
+        _cs: &Colorspace,
+        _isolated: bool,
+        _knockout: bool,
+        _blendmode: BlendMode,
+        _alpha: f32,
+    ) {
+        self.unsupported = true;
+    }
+
+    fn begin_tile(
+        &mut self,
+        _area: Rect,
+        _view: Rect,
+        _x_step: f32,
+        _y_step: f32,
+        _ctm: Matrix,
+        _id: Option<NonZero<i32>>,
+        _doc_id: Option<NonZero<i32>>,
+    ) -> Option<NonZero<i32>> {
+        self.unsupported = true;
+        None
+    }
+}
+
+struct TransformedCmdCollector {
+    ctm: Matrix,
+    cmds: Vec<Cmd>,
+    overflow: bool,
+}
+
+impl TransformedCmdCollector {
+    fn pt(&mut self, x: f32, y: f32) -> (f32, f32) {
+        let tx = x * self.ctm.a + y * self.ctm.c + self.ctm.e;
+        let ty = x * self.ctm.b + y * self.ctm.d + self.ctm.f;
+        if !tx.is_finite() || !ty.is_finite() || tx.abs() > 16.0 || ty.abs() > 16.0 {
+            self.overflow = true;
+        }
+        (tx, ty)
+    }
+}
+
+impl PathWalker for TransformedCmdCollector {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (tx, ty) = self.pt(x, y);
+        self.cmds.push(Cmd::Move(tx, ty));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (tx, ty) = self.pt(x, y);
+        self.cmds.push(Cmd::Line(tx, ty));
+    }
+    fn curve_to(&mut self, cx1: f32, cy1: f32, cx2: f32, cy2: f32, ex: f32, ey: f32) {
+        let (tcx1, tcy1) = self.pt(cx1, cy1);
+        let (tcx2, tcy2) = self.pt(cx2, cy2);
+        let (tex, tey) = self.pt(ex, ey);
+        self.cmds
+            .push(Cmd::Curve(tcx1, tcy1, tcx2, tcy2, tex, tey));
+    }
+    fn close(&mut self) {
+        self.cmds.push(Cmd::Close);
+    }
 }
 
 /// A [`PathWalker`] that copies a path into the command list the font builder
@@ -1120,6 +1380,7 @@ mod tests {
                 (28, Some(vec![Cmd::Move(0.0, 0.0), Cmd::Line(0.4, 0.7)])),
                 (49, Some(vec![Cmd::Move(0.0, 0.0), Cmd::Line(0.9, 0.7)])),
             ]),
+            unoutlineable: HashSet::new(),
             seen: HashSet::from([28, 49]),
             advances: HashMap::from([(28, 0.3f32), (49, 0.6f32)]),
             by_code,
@@ -1148,39 +1409,41 @@ mod tests {
         );
     }
 
+    fn build_pdf(objects: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(obj);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes(),
+        );
+        for offset in &offsets[1..] {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    fn stream_obj(dict_extra: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< /Length {}{} >>\nstream\n", data.len(), dict_extra).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
     #[test]
     fn two_embedded_fonts_with_the_same_name_stay_separate() {
-        fn build_pdf(objects: Vec<Vec<u8>>) -> Vec<u8> {
-            let mut pdf = b"%PDF-1.4\n".to_vec();
-            let mut offsets = vec![0usize];
-            for (i, obj) in objects.iter().enumerate() {
-                offsets.push(pdf.len());
-                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-                pdf.extend_from_slice(obj);
-                pdf.extend_from_slice(b"\nendobj\n");
-            }
-            let xref = pdf.len();
-            pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
-            for offset in &offsets[1..] {
-                pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-            }
-            pdf.extend_from_slice(
-                format!(
-                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                    offsets.len()
-                )
-                .as_bytes(),
-            );
-            pdf
-        }
-
-        fn stream_obj(dict_extra: &str, data: &[u8]) -> Vec<u8> {
-            let mut out = format!("<< /Length {}{} >>\nstream\n", data.len(), dict_extra).into_bytes();
-            out.extend_from_slice(data);
-            out.extend_from_slice(b"\nendstream");
-            out
-        }
-
         fn tounicode_cmap(code: u32, ch: char) -> Vec<u8> {
             let body = format!(
                 "/CIDInit /ProcSet findresource begin\n\
@@ -1298,5 +1561,165 @@ mod tests {
         reopened.plan_fonts().expect("replan");
         let re_rendered = reopened.render_page(0, &opts).expect("rerender");
         assert_eq!(re_rendered.svg, rendered.svg, "save/reopen must be deterministic");
+    }
+
+    #[test]
+    fn type3_vector_font_plans_and_renders_text_and_fallback() {
+        let tounicode = stream_obj(
+            "",
+            b"/CIDInit /ProcSet findresource begin\n\
+              12 dict begin\n\
+              begincmap\n\
+              /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+              /CMapName /Adobe-Identity-UCS def\n\
+              /CMapType 2 def\n\
+              1 begincodespacerange\n\
+              <00> <FF>\n\
+              endcodespacerange\n\
+              2 beginbfchar\n\
+              <41> <0041>\n\
+              <42> <0020>\n\
+              endbfchar\n\
+              endcmap\n\
+              CMapName currentdict /CMap defineresource pop\n\
+              end\n\
+              end\n",
+        );
+        let content = b"BT /F1 18 Tf 20 100 Td <4142> Tj ET";
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /Type3 /BaseFont /TestType3 /Name /TestType3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /FirstChar 65 /LastChar 66 /Widths [684 318] /Encoding << /Type /Encoding /Differences [65 /A /space] >> /CharProcs << /A 6 0 R /space 7 0 R >> /ToUnicode 8 0 R >>".to_vec(),
+            stream_obj("", b"684 0 0 0 600 700 d1\n100 0 m 500 0 l 300 700 l h f"),
+            stream_obj("", b"318 0 0 0 0 0 d1\nf"),
+            tounicode,
+        ];
+
+        let pdf = build_pdf(objects);
+        let mut core = crate::Core::open(&pdf, "application/pdf").expect("open");
+        let opts = crate::RenderOptions {
+            embed_fonts: true,
+            ..Default::default()
+        };
+
+        // Before plan_fonts(), Type 3 glyph must still render visibly via fallback replay.
+        let un_planned = core.render_page(0, &opts).expect("unplanned render");
+        assert!(
+            un_planned.svg.contains("<path "),
+            "fallback render must emit path for Type 3 glyph: {}",
+            un_planned.svg
+        );
+
+        core.plan_fonts().expect("plan");
+        assert_eq!(core.faces().len(), 1, "Type 3 font must build one face");
+        let compiled = core.plan_for_probe().compiled_faces();
+        assert_eq!(compiled.len(), 1);
+        let a_glyph = compiled[0]
+            .glyphs
+            .iter()
+            .find(|(_, codes, _, _)| codes.contains(&(b'A' as u32)))
+            .expect("compiled face must contain glyph for 'A'");
+        assert!(
+            !a_glyph.2.is_empty(),
+            "Type 3 glyph 'A' must have non-empty em-unit outline"
+        );
+        match a_glyph.2[0] {
+            Cmd::Move(x, y) => {
+                assert!((x - 0.1).abs() < 1e-4 && y.abs() < 1e-4, "got ({x}, {y})");
+            }
+            other => panic!("unexpected first cmd: {other:?}"),
+        }
+
+        let rendered = core.render_page(0, &opts).expect("planned render");
+        assert_eq!(rendered.stats.fonts, 1);
+        assert!(rendered.stats.as_text >= 1);
+        assert!(rendered.svg.contains(&core.faces()[0].family));
+        assert!(
+            rendered.svg.contains(">A </tspan>"),
+            "svg missing A: {}",
+            rendered.svg
+        );
+
+        let saved = core.save().expect("save");
+        let mut reopened = crate::Core::open(&saved, "application/pdf").expect("reopen");
+        reopened.plan_fonts().expect("replan");
+        let re_rendered = reopened.render_page(0, &opts).expect("rerender");
+        assert_eq!(
+            re_rendered.svg, rendered.svg,
+            "save/reopen must be deterministic"
+        );
+    }
+
+    #[test]
+    fn two_type3_fonts_with_same_base_name_stay_separate() {
+        let content = b"BT /F1 18 Tf 20 100 Td <41> Tj /F2 18 Tf 40 0 Td <41> Tj ET";
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Resources << /Font << /F1 5 0 R /F2 7 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /Type3 /BaseFont /BMQQDV+DejaVuSans /Name /BMQQDV+DejaVuSans /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /FirstChar 65 /LastChar 65 /Widths [600] /Encoding << /Type /Encoding /Differences [65 /A] >> /CharProcs << /A 6 0 R >> >>".to_vec(),
+            stream_obj("", b"600 0 0 0 600 700 d1\n100 0 m 500 0 l 300 700 l h f"),
+            b"<< /Type /Font /Subtype /Type3 /BaseFont /BMQQDV+DejaVuSans /Name /BMQQDV+DejaVuSans /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /FirstChar 65 /LastChar 65 /Widths [600] /Encoding << /Type /Encoding /Differences [65 /A] >> /CharProcs << /A 8 0 R >> >>".to_vec(),
+            stream_obj("", b"600 0 0 0 600 700 d1\n100 0 400 700 re f"),
+        ];
+
+        let pdf = build_pdf(objects);
+        let mut core = crate::Core::open(&pdf, "application/pdf").expect("open");
+        core.plan_fonts().expect("plan");
+        assert_eq!(
+            core.faces().len(),
+            2,
+            "two distinct Type 3 fonts sharing a BaseFont must yield two faces"
+        );
+        assert_ne!(core.faces()[0].family, core.faces()[1].family);
+        let compiled = core.plan_for_probe().compiled_faces();
+        assert_eq!(compiled.len(), 2);
+        assert_ne!(compiled[0].glyphs[0].2, compiled[1].glyphs[0].2);
+    }
+
+    #[test]
+    fn type3_non_outlineable_colored_and_bitmap_glyphs_replay_faithfully() {
+        let mut img_proc = b"600 0 0 0 600 700 d1\n600 0 0 600 0 0 cm\nBI\n/IM true\n/W 2\n/H 2\n/BPC 1\n/D [1 0]\nID ".to_vec();
+        img_proc.extend_from_slice(b"\x80\x40\nEI");
+        let content = b"BT /F1 18 Tf 20 100 Td <41> Tj 0 0 1 rg 40 0 Td <42> Tj ET";
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /Type3 /BaseFont /MixedType3 /Name /MixedType3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /FirstChar 65 /LastChar 66 /Widths [600 600] /Encoding << /Type /Encoding /Differences [65 /A /B] >> /CharProcs << /A 6 0 R /B 7 0 R >> >>".to_vec(),
+            stream_obj("", b"600 0 d0\n1 0 0 rg\n100 0 400 700 re f"),
+            stream_obj("", &img_proc),
+        ];
+
+        let pdf = build_pdf(objects);
+        let mut core = crate::Core::open(&pdf, "application/pdf").expect("open");
+        core.plan_fonts().expect("plan");
+        assert_eq!(
+            core.faces().len(),
+            0,
+            "non-outlineable Type 3 glyphs must not build empty WOFF faces"
+        );
+
+        let opts = crate::RenderOptions {
+            embed_fonts: true,
+            ..Default::default()
+        };
+        let rendered = core.render_page(0, &opts).expect("render");
+        assert!(
+            rendered.svg.contains("fill=\"#ff0000\""),
+            "colored d0 Type 3 glyph must keep its red fill: {}",
+            rendered.svg
+        );
+        assert!(
+            rendered.svg.contains("<mask ")
+                && rendered.svg.contains("<image ")
+                && rendered.svg.contains("fill=\"#0000ff\""),
+            "uncolored d1 bitmap Type 3 glyph must render mask+image with caller's blue fill: {}",
+            rendered.svg
+        );
     }
 }

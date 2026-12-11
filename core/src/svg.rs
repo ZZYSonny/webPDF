@@ -414,6 +414,10 @@ pub struct SvgDevice {
     open: Vec<Open>,
     ids: u32,
     stats: PageStats,
+    /// Inherited fill colour and alpha when replaying an uncolored (`d1`) Type 3 glyph.
+    t3_paint: Option<(String, f32)>,
+    /// Nesting depth while replaying Type 3 glyphs, guarding against recursive Type 3 fonts.
+    t3_depth: u8,
 }
 
 fn cell(v: f32) -> i64 {
@@ -493,6 +497,8 @@ impl SvgDevice {
             open: Vec::new(),
             ids: 0,
             stats: PageStats::default(),
+            t3_paint: None,
+            t3_depth: 0,
         }
     }
 
@@ -731,6 +737,88 @@ impl SvgDevice {
         self.path_element(outline, m, paint, false, None);
     }
 
+    fn effective_paint(
+        &self,
+        cs: &Colorspace,
+        color: &[f32],
+        alpha: f32,
+        cp: ColorParams,
+    ) -> (String, f32) {
+        if let Some((ref hex, base_alpha)) = self.t3_paint {
+            (hex.clone(), (base_alpha * alpha).clamp(0.0, 1.0))
+        } else {
+            (rgb(cs, color, cp), alpha)
+        }
+    }
+
+    /// Replay a Type 3 glyph's display list in a child `SvgDevice` when no compiled
+    /// face outline is available (e.g. before `plan_fonts()`, or for colored `d0` /
+    /// bitmap Type 3 glyphs).
+    fn draw_t3_glyph(
+        &mut self,
+        font: &mupdf::Font,
+        gid: i32,
+        m: &Matrix,
+        fill_color: &str,
+        fill_alpha: f32,
+    ) -> bool {
+        if self.t3_depth >= 8 {
+            return false;
+        }
+        let ffi::T3GlyphLookup::Glyph(t3) = ffi::t3_glyph(font, gid) else {
+            return false;
+        };
+        let ctm = t3.matrix.clone() * m.clone();
+        let t3_paint = t3
+            .is_uncolored()
+            .then(|| (fill_color.to_string(), fill_alpha));
+        let child_opts = RenderOptions {
+            id_prefix: self.prefix.clone(),
+            ..Default::default()
+        };
+        let mut child = SvgDevice::new(
+            Rc::clone(&self.plan),
+            Rc::new(CharGrid::new(&[])),
+            &[],
+            self.page,
+            &child_opts,
+        );
+        child.ids = self.ids;
+        child.t3_paint = t3_paint;
+        child.t3_depth = self.t3_depth + 1;
+        let child_rc = Rc::new(RefCell::new(child));
+        let ok = {
+            let Ok(dev) = mupdf::Device::from_native(child_rc.clone()) else {
+                return false;
+            };
+            t3.list.run(&dev, &ctm, Rect::INF).is_ok()
+        };
+        let mut child = match Rc::try_unwrap(child_rc) {
+            Ok(cell) => cell.into_inner(),
+            Err(shared) => shared.borrow_mut().take(),
+        };
+        child.flush_run();
+        child.release();
+        while !child.open.is_empty() {
+            child.close_one();
+        }
+        self.ids = child.ids;
+        self.defs.push_str(&child.defs);
+        for entry in child.used {
+            if !self.used.contains(&entry) {
+                self.used.push(entry);
+            }
+        }
+        self.stats.images += child.stats.images;
+        self.stats.shades += child.stats.shades;
+        if ok && !child.body.is_empty() {
+            self.stats.as_outlines += 1;
+            self.emit(&child.body);
+            return true;
+        }
+        false
+    }
+
     fn entry_for(&mut self, font: mupdf::Font) -> Option<usize> {
         let ptr = crate::ffi::font_ptr(&font);
         if let Some(&entry) = self.font_cache.get(&ptr) {
@@ -744,19 +832,32 @@ impl SvgDevice {
 
     /// Every glyph of a text object, as outlines: the fallback for a glyph no
     /// face can be promised for.
-    fn text_outlines(&mut self, text: &Text, ctm: &Matrix, paint: &str, stroke: Option<&StrokeState>) {
+    fn text_outlines(
+        &mut self,
+        text: &Text,
+        ctm: &Matrix,
+        paint: &str,
+        fill_color: &str,
+        fill_alpha: f32,
+        stroke: Option<&StrokeState>,
+    ) {
         for span in text.spans() {
             let font = span.font();
             let trm = span.trm();
+            let is_t3 = ffi::is_type3(&font);
             for item in span.items() {
                 let gid = item.gid();
                 if gid < 0 {
                     continue;
                 }
+                let m = trm.clone() * Matrix::new_translate(item.x(), item.y()) * ctm.clone();
+                if is_t3 {
+                    self.draw_t3_glyph(&font, gid, &m, fill_color, fill_alpha);
+                    continue;
+                }
                 let Ok(Some(outline)) = font.outline_glyph(gid) else {
                     continue;
                 };
-                let m = trm.clone() * Matrix::new_translate(item.x(), item.y()) * ctm.clone();
                 // An outline is in em units, so a stroke width in user space has
                 // to be divided by how many units an em is on the page - the
                 // same expansion the run writer puts in `font-size`. Writing the
@@ -779,14 +880,22 @@ impl SvgDevice {
 
     /// Write a text object, as `<text>` where the plan has a face and as
     /// outlines where it does not.
-    fn text(&mut self, text: &Text, ctm: &Matrix, paint: &str, stroke: Option<&StrokeState>) {
+    fn text(
+        &mut self,
+        text: &Text,
+        ctm: &Matrix,
+        paint: &str,
+        fill_color: &str,
+        fill_alpha: f32,
+        stroke: Option<&StrokeState>,
+    ) {
         // A stroked glyph is a different drawing from a filled one and cannot be
         // written as a character, so stroked text stays outlines - which is what
         // the per-page pipeline did with it too. The stroke is the page's, not a
         // fill in the stroke's colour: a hairline stem and a filled stem are not
         // the same mark.
         if let Some(state) = stroke {
-            self.text_outlines(text, ctm, paint, Some(state));
+            self.text_outlines(text, ctm, paint, fill_color, fill_alpha, Some(state));
             return;
         }
         for span in text.spans() {
@@ -918,11 +1027,15 @@ impl SvgDevice {
                             }
                         }
                         self.flush_run();
-                        let Ok(Some(outline)) = font.outline_glyph(gid as i32) else {
-                            continue;
-                        };
-                        self.stats.as_outlines += 1;
-                        self.glyph_outline(&outline, &m, paint);
+                        if ffi::is_type3(&font) {
+                            self.draw_t3_glyph(&font, gid as i32, &m, fill_color, fill_alpha);
+                        } else {
+                            let Ok(Some(outline)) = font.outline_glyph(gid as i32) else {
+                                continue;
+                            };
+                            self.stats.as_outlines += 1;
+                            self.glyph_outline(&outline, &m, paint);
+                        }
                     }
                 }
             }
@@ -1317,7 +1430,8 @@ impl NativeDevice for SvgDevice {
         alpha: f32,
         cp: ColorParams,
     ) {
-        let mut paint = format!(" fill=\"{}\"", rgb(cs, color, cp));
+        let (hex, alpha) = self.effective_paint(cs, color, alpha, cp);
+        let mut paint = format!(" fill=\"{hex}\"");
         if let Some(o) = opacity(alpha) {
             let _ = write!(paint, " fill-opacity=\"{o}\"");
         }
@@ -1334,7 +1448,8 @@ impl NativeDevice for SvgDevice {
         alpha: f32,
         cp: ColorParams,
     ) {
-        let mut paint = format!(" stroke=\"{}\"", rgb(cs, color, cp));
+        let (hex, alpha) = self.effective_paint(cs, color, alpha, cp);
+        let mut paint = format!(" stroke=\"{hex}\"");
         if let Some(o) = opacity(alpha) {
             let _ = write!(paint, " stroke-opacity=\"{o}\"");
         }
@@ -1354,11 +1469,12 @@ impl NativeDevice for SvgDevice {
         alpha: f32,
         cp: ColorParams,
     ) {
-        let mut paint = format!(" fill=\"{}\"", rgb(cs, color, cp));
+        let (hex, alpha) = self.effective_paint(cs, color, alpha, cp);
+        let mut paint = format!(" fill=\"{hex}\"");
         if let Some(o) = opacity(alpha) {
             let _ = write!(paint, " fill-opacity=\"{o}\"");
         }
-        self.text(text, &ctm, &paint, None);
+        self.text(text, &ctm, &paint, &hex, alpha, None);
     }
 
     fn stroke_text(
@@ -1371,11 +1487,12 @@ impl NativeDevice for SvgDevice {
         alpha: f32,
         cp: ColorParams,
     ) {
-        let mut paint = format!(" stroke=\"{}\"", rgb(cs, color, cp));
+        let (hex, alpha) = self.effective_paint(cs, color, alpha, cp);
+        let mut paint = format!(" stroke=\"{hex}\"");
         if let Some(o) = opacity(alpha) {
             let _ = write!(paint, " stroke-opacity=\"{o}\"");
         }
-        self.text(text, &ctm, &paint, Some(stroke));
+        self.text(text, &ctm, &paint, &hex, alpha, Some(stroke));
     }
 
     fn clip_text(&mut self, text: &Text, ctm: Matrix, _scissor: Rect) {
@@ -1673,6 +1790,11 @@ impl NativeDevice for SvgDevice {
     fn ignore_text(&mut self, _text: &Text, _ctm: Matrix) {}
 
     fn fill_shade(&mut self, shade: &Shade, ctm: Matrix, alpha: f32, cp: ColorParams) {
+        let alpha = if let Some((_, base_alpha)) = self.t3_paint {
+            (base_alpha * alpha).clamp(0.0, 1.0)
+        } else {
+            alpha
+        };
         if alpha == 0.0 {
             return;
         }
@@ -1688,6 +1810,11 @@ impl NativeDevice for SvgDevice {
     }
 
     fn fill_image(&mut self, img: &Image, ctm: Matrix, alpha: f32, _cp: ColorParams) {
+        let alpha = if let Some((_, base_alpha)) = self.t3_paint {
+            (base_alpha * alpha).clamp(0.0, 1.0)
+        } else {
+            alpha
+        };
         if alpha == 0.0 {
             return;
         }
@@ -1728,6 +1855,7 @@ impl NativeDevice for SvgDevice {
         alpha: f32,
         cp: ColorParams,
     ) {
+        let (hex, alpha) = self.effective_paint(cs, color, alpha, cp);
         if alpha == 0.0 {
             return;
         }
@@ -1758,10 +1886,9 @@ impl NativeDevice for SvgDevice {
         let _ = write!(el, "<g transform=\"{}\">", matrix_attr(&local));
         let _ = write!(
             el,
-            "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{}\"",
+            "<rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"{hex}\"",
             num(w),
             num(h),
-            rgb(cs, color, cp)
         );
         if let Some(o) = opacity(alpha) {
             let _ = write!(el, " fill-opacity=\"{o}\"");
@@ -2235,6 +2362,8 @@ impl SvgDevice {
             open: std::mem::take(&mut self.open),
             ids: self.ids,
             stats: self.stats,
+            t3_paint: self.t3_paint.clone(),
+            t3_depth: self.t3_depth,
         }
     }
 }
