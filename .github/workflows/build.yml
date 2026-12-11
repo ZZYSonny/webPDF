@@ -14,8 +14,8 @@
 # stays, because a type error means the artifact would be built from source that
 # does not compile as written.
 #
-# The demo is two compiled halves, so this job installs two toolchains before it
-# builds anything. The core is Rust around C - MuPDF - and is built to
+# The demo is two compiled halves, so the build job installs two toolchains
+# before it builds anything. The core is Rust around C - MuPDF - and is built to
 # WebAssembly by Emscripten; the viewer is TypeScript, built by Vite.
 # `npm run build:pages` runs both in order, and `npm run build:wasm` finds the
 # Emscripten SDK through `$EMSDK`, sources its `emsdk_env.sh` and links with that
@@ -29,16 +29,20 @@
 # public URL. Nothing in this repository is a PDF, so there is no corpus for the
 # build to ship, and the PDF cache the tests use is not consulted here at all.
 #
-# The extension is built here too, and it is a *build*: the job produces the
-# Chrome Web Store zip and uploads it as an artifact. Nothing is released and
+# The extension is built here too, and it is a *build*: the build job produces
+# the Chrome Web Store zip and uploads it as an artifact. Nothing is released and
 # nothing is published to the Chrome Web Store - the zip is the deliverable, and
 # the store takes it from the run. No signing key is involved: the store rejects
 # a manifest `key` and a `.crx`, and signs the upload itself.
 #
-# One job for both, because they are two halves of the same thing: the extension
-# frames the site this job publishes, so a run that ships a viewer and an
-# extension that cannot draw with it is worse than a run that ships neither, and
-# a failure in either build stops the deploy rather than publishing half of it.
+# Both halves are built and packed together in `build`, because the extension
+# frames the site this workflow publishes: a run that ships a viewer and an
+# extension that cannot draw with it is worse than a run that ships neither, so
+# a failure in either stops the run before `deploy` starts. Publishing itself
+# lives in a separate `deploy` job (`needs: build`) so `actions/deploy-pages`
+# runs after a fresh runner startup instead of racing artifact indexing right
+# after `upload-pages-artifact`, and a failed deploy can be re-run cleanly without
+# rebuilding or uploading a duplicate `github-pages` artifact.
 
 name: Build
 
@@ -61,8 +65,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Build, pack and deploy
+  build:
+    name: Build and pack
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -116,10 +120,16 @@ jobs:
         with:
           path: dist/demo
           retention-days: 1
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       # The deployment environment, and its URL, come from this step: it is the
       # only thing that knows where the site ended up.
       - id: deployment
         uses: actions/deploy-pages@v5
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
